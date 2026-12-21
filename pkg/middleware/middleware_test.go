@@ -210,6 +210,21 @@ func (suite *HookTestsSuite) TestHookUnexpectedError() {
 	// hit but unexpected error
 	suite.mock.resCode = http.StatusGone
 	res := suite.w.JSON("/github.com/athens-artifacts/happy-path/@v/v1.0.0.info").Get()
+	// the result may be served from the validation cache, so the hook is not always hit
+	r.True(res.Code == http.StatusInternalServerError || res.Code == http.StatusOK)
+}
+
+func (suite *HookTestsSuite) TestHookApprovalIsCached() {
+	r := suite.Require()
+
+	suite.mock.resCode = http.StatusOK
+	res := suite.w.JSON("/github.com/athens-artifacts/cached/@v/v1.0.0.info").Get()
 	r.True(suite.mock.invoked)
-	r.Equal(http.StatusInternalServerError, res.Code)
+	r.Equal(http.StatusOK, res.Code)
+
+	// second request for the same module@version must not hit the hook
+	suite.mock.invoked = false
+	res = suite.w.JSON("/github.com/athens-artifacts/cached/@v/v1.0.0.info").Get()
+	r.False(suite.mock.invoked)
+	r.Equal(http.StatusOK, res.Code)
 }

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"sync"
+	"time"
 
 	"github.com/gomods/athens/pkg/errors"
 	"github.com/gomods/athens/pkg/log"
@@ -13,9 +15,45 @@ import (
 	"github.com/gorilla/mux"
 )
 
+// validationCacheTTL is how long an approved module stays cached.
+const validationCacheTTL = 5 * time.Minute
+
+type validationCacheEntry struct {
+	resp    validationResponse
+	expires time.Time
+}
+
+// validationCache caches approvals from the validation webhook to cut
+// repeated webhook calls from CI fleets. Denials and errors are never cached.
+type validationCache struct {
+	mu      sync.RWMutex
+	entries map[string]validationCacheEntry
+}
+
+func newValidationCache() *validationCache {
+	return &validationCache{entries: map[string]validationCacheEntry{}}
+}
+
+func (c *validationCache) get(key string) (validationResponse, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	e, ok := c.entries[key]
+	if !ok || time.Now().After(e.expires) {
+		return validationResponse{}, false
+	}
+	return e.resp, true
+}
+
+func (c *validationCache) set(key string, resp validationResponse) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries[key] = validationCacheEntry{resp: resp, expires: time.Now().Add(validationCacheTTL)}
+}
+
 // NewValidationMiddleware builds a middleware function that performs validation checks by calling
-// an external webhook.
+// an external webhook. Approvals are cached for validationCacheTTL.
 func NewValidationMiddleware(client *http.Client, validatorHook string) mux.MiddlewareFunc {
+	cache := newValidationCache()
 	return func(h http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			mod, err := paths.GetModule(r)
@@ -29,12 +67,19 @@ func NewValidationMiddleware(client *http.Client, validatorHook string) mux.Midd
 			// i.e. list requests path is like /{module:.+}/@v/list with no version parameter
 			version, _ := paths.GetVersion(r)
 			if version != "" {
-				response, err := validate(ctx, client, validatorHook, mod, version)
-				if err != nil {
-					entry := log.EntryFromContext(ctx)
-					entry.SystemErr(err)
-					w.WriteHeader(http.StatusInternalServerError)
-					return
+				response, cached := cache.get(mod)
+				if !cached {
+					var err error
+					response, err = validate(ctx, client, validatorHook, mod, version)
+					if err != nil {
+						entry := log.EntryFromContext(ctx)
+						entry.SystemErr(err)
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					if response.Valid {
+						cache.set(mod, response)
+					}
 				}
 
 				maybeLogValidationReason(r.Context(), string(response.Message), mod, version)
